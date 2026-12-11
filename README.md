@@ -51,7 +51,7 @@ cd backup_gui
 cargo build --release
 ```
 
-Hasil build: `target\release\backup_project.exe`. File ini berdiri sendiri. Salin ke Desktop atau folder mana pun, lalu jalankan dengan klik dua kali.
+Hasil build: `target\release\backup_gui.exe`. File ini berdiri sendiri. Salin ke Desktop atau folder mana pun, lalu jalankan dengan klik dua kali.
 
 Untuk mencoba tanpa build release (jendela konsol ikut muncul untuk debug):
 
@@ -67,7 +67,7 @@ cargo run
 
 ## Cara Pakai
 
-1. Buka `backup_project.exe`.
+1. Buka `backup_gui.exe`.
 2. Isi atau pilih **Folder Sumber** (folder proyek) dan **Folder Tujuan** (misalnya folder di flashdisk).
 3. Atur **Pengecualian**: nama folder dipisahkan koma, contoh `node_modules, .git, vendor, .next`.
 4. Klik **Simulasi (Dry Run)** terlebih dahulu dan periksa log. Setiap baris diawali `[DRY RUN]`.
