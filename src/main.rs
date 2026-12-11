@@ -30,6 +30,8 @@ struct BackupApp {
     is_running: bool,
     #[serde(skip)]
     rx: Option<Receiver<WorkerMsg>>,
+    #[serde(skip)]
+    dry_run: bool,
 }
 
 impl Default for BackupApp {
@@ -41,6 +43,7 @@ impl Default for BackupApp {
             logs: vec!["Aplikasi siap. Pengaturan terakhir otomatis dimuat.".to_owned()],
             is_running: false,
             rx: None,
+            dry_run: false,
         }
     }
 }
@@ -54,7 +57,7 @@ impl BackupApp {
         Self::default()
     }
 
-    fn start_sync(&mut self) {
+    fn start_sync(&mut self, dry_run: bool) {
         let src = PathBuf::from(self.src_path.trim());
         let dst = PathBuf::from(self.dst_path.trim());
 
@@ -77,11 +80,18 @@ impl BackupApp {
         let (tx, rx) = mpsc::channel();
         self.rx = Some(rx);
         self.is_running = true;
+        self.dry_run = dry_run;
         self.logs.clear();
-        self.logs.push("Memulai sinkronisasi mirror...".to_owned());
+        if dry_run {
+            self.logs.push(
+                "[DRY RUN] Mode simulasi: tidak ada file yang disalin atau dihapus.".to_owned(),
+            );
+        } else {
+            self.logs.push("Memulai sinkronisasi mirror...".to_owned());
+        }
 
         thread::spawn(move || {
-            match run_mirror(&src, &dst, &excludes, &tx) {
+            match run_mirror(&src, &dst, &excludes, dry_run, &tx) {
                 Ok((copied, deleted)) => {
                     let _ = tx.send(WorkerMsg::Done(copied, deleted));
                 }
@@ -105,10 +115,17 @@ impl eframe::App for BackupApp {
                 match msg {
                     WorkerMsg::Log(line) => self.logs.push(line),
                     WorkerMsg::Done(c, d) => {
-                        self.logs.push(format!(
-                            "SELESAI! Disalin/diperbarui: {}, Dihapus di tujuan: {}",
-                            c, d
-                        ));
+                        if self.dry_run {
+                            self.logs.push(format!(
+                                "SIMULASI SELESAI! Akan disalin/diperbarui: {}, Akan dihapus di tujuan: {}",
+                                c, d
+                            ));
+                        } else {
+                            self.logs.push(format!(
+                                "SELESAI! Disalin/diperbarui: {}, Dihapus di tujuan: {}",
+                                c, d
+                            ));
+                        }
                         self.is_running = false;
                     }
                     WorkerMsg::Error(err) => {
@@ -167,7 +184,14 @@ impl eframe::App for BackupApp {
                     "Mulai Backup Sekarang"
                 };
                 if ui.add_enabled(!self.is_running, egui::Button::new(btn_label)).clicked() {
-                    self.start_sync();
+                    self.start_sync(false);
+                }
+                if ui
+                    .add_enabled(!self.is_running, egui::Button::new("Simulasi (Dry Run)"))
+                    .on_hover_text("Tampilkan apa yang akan disalin/dihapus tanpa mengubah file apa pun")
+                    .clicked()
+                {
+                    self.start_sync(true);
                 }
                 if ui.add_enabled(!self.is_running, egui::Button::new("Bersihkan Log")).clicked() {
                     self.logs.clear();
@@ -198,13 +222,21 @@ fn run_mirror(
     src: &Path,
     dst: &Path,
     excludes: &HashSet<String>,
+    dry_run: bool,
     tx: &Sender<WorkerMsg>,
 ) -> io::Result<(usize, usize)> {
     let mut copied = 0;
     let mut deleted = 0;
+    // Awalan log: dalam mode simulasi setiap aksi ditandai [DRY RUN]
+    let tag = if dry_run { "[DRY RUN] " } else { "" };
 
-    if !dst.exists() {
-        fs::create_dir_all(dst)?;
+    let dst_exists = dst.exists();
+    if !dst_exists {
+        if dry_run {
+            let _ = tx.send(WorkerMsg::Log(format!("{}[BUAT DIR]   {}", tag, dst.display())));
+        } else {
+            fs::create_dir_all(dst)?;
+        }
     }
 
     let mut valid_names = HashSet::new();
@@ -218,19 +250,34 @@ fn run_mirror(
         valid_names.insert(name);
     }
 
-    for entry in fs::read_dir(dst)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        let target = entry.path();
-        if !valid_names.contains(&name) {
-            if entry.file_type()?.is_dir() {
-                let _ = tx.send(WorkerMsg::Log(format!("[HAPUS DIR]  {}", target.display())));
-                fs::remove_dir_all(&target)?;
-            } else {
-                let _ = tx.send(WorkerMsg::Log(format!("[HAPUS FILE] {}", target.display())));
-                fs::remove_file(&target)?;
+    // Dalam dry run folder tujuan mungkin belum ada, jadi tidak ada yang perlu dihapus
+    if dst_exists {
+        for entry in fs::read_dir(dst)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let target = entry.path();
+            if !valid_names.contains(&name) {
+                if entry.file_type()?.is_dir() {
+                    let _ = tx.send(WorkerMsg::Log(format!(
+                        "{}[HAPUS DIR]  {}",
+                        tag,
+                        target.display()
+                    )));
+                    if !dry_run {
+                        fs::remove_dir_all(&target)?;
+                    }
+                } else {
+                    let _ = tx.send(WorkerMsg::Log(format!(
+                        "{}[HAPUS FILE] {}",
+                        tag,
+                        target.display()
+                    )));
+                    if !dry_run {
+                        fs::remove_file(&target)?;
+                    }
+                }
+                deleted += 1;
             }
-            deleted += 1;
         }
     }
 
@@ -245,12 +292,14 @@ fn run_mirror(
             if excludes.contains(name_str.as_ref()) {
                 continue;
             }
-            let (c, d) = run_mirror(&s_path, &d_path, excludes, tx)?;
+            let (c, d) = run_mirror(&s_path, &d_path, excludes, dry_run, tx)?;
             copied += c;
             deleted += d;
         } else if should_copy(&s_path, &d_path)? {
-            let _ = tx.send(WorkerMsg::Log(format!("[SALIN]      {}", d_path.display())));
-            fs::copy(&s_path, &d_path)?;
+            let _ = tx.send(WorkerMsg::Log(format!("{}[SALIN]      {}", tag, d_path.display())));
+            if !dry_run {
+                fs::copy(&s_path, &d_path)?;
+            }
             copied += 1;
         }
     }
@@ -285,4 +334,57 @@ fn main() -> eframe::Result {
         options,
         Box::new(|cc| Ok(Box::new(BackupApp::new(cc)))),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn setup(name: &str) -> (PathBuf, PathBuf) {
+        let root = std::env::temp_dir().join(format!("backup_test_{}", name));
+        let _ = fs::remove_dir_all(&root);
+        let src = root.join("src");
+        let dst = root.join("dst");
+        fs::create_dir_all(src.join("sub")).unwrap();
+        fs::create_dir_all(src.join("node_modules")).unwrap();
+        fs::write(src.join("a.txt"), "a").unwrap();
+        fs::write(src.join("sub").join("b.txt"), "b").unwrap();
+        fs::create_dir_all(dst.join("old_dir")).unwrap();
+        fs::write(dst.join("old.txt"), "old").unwrap();
+        (src, dst)
+    }
+
+    fn excludes() -> HashSet<String> {
+        ["node_modules".to_owned()].into_iter().collect()
+    }
+
+    #[test]
+    fn dry_run_tidak_mengubah_tujuan() {
+        let (src, dst) = setup("dry");
+        let (tx, rx) = mpsc::channel();
+        let (c, d) = run_mirror(&src, &dst, &excludes(), true, &tx).unwrap();
+        assert_eq!((c, d), (2, 2));
+        assert!(dst.join("old.txt").exists());
+        assert!(dst.join("old_dir").exists());
+        assert!(!dst.join("a.txt").exists());
+        assert!(!dst.join("sub").exists());
+        drop(tx);
+        assert!(rx.iter().all(|m| match m {
+            WorkerMsg::Log(l) => l.starts_with("[DRY RUN]"),
+            _ => true,
+        }));
+    }
+
+    #[test]
+    fn mode_normal_sama_dengan_hasil_simulasi() {
+        let (src, dst) = setup("real");
+        let (tx, _rx) = mpsc::channel();
+        let (c, d) = run_mirror(&src, &dst, &excludes(), false, &tx).unwrap();
+        assert_eq!((c, d), (2, 2));
+        assert!(!dst.join("old.txt").exists());
+        assert!(!dst.join("old_dir").exists());
+        assert!(dst.join("a.txt").exists());
+        assert!(dst.join("sub").join("b.txt").exists());
+        assert!(!dst.join("node_modules").exists());
+    }
 }
