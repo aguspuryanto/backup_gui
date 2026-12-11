@@ -1,0 +1,288 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+use eframe::egui;
+use rfd::FileDialog;
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::thread;
+use std::time::SystemTime;
+
+enum WorkerMsg {
+    Log(String),
+    Done(usize, usize),
+    Error(String),
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(default)]
+struct BackupApp {
+    src_path: String,
+    dst_path: String,
+    exclude_input: String,
+
+    #[serde(skip)]
+    logs: Vec<String>,
+    #[serde(skip)]
+    is_running: bool,
+    #[serde(skip)]
+    rx: Option<Receiver<WorkerMsg>>,
+}
+
+impl Default for BackupApp {
+    fn default() -> Self {
+        Self {
+            src_path: r"C:\Users\agusp\Downloads\PROJECT".to_owned(),
+            dst_path: r"D:\PROJECT".to_owned(),
+            exclude_input: "node_modules, .git, vendor, .next".to_owned(),
+            logs: vec!["Aplikasi siap. Pengaturan terakhir otomatis dimuat.".to_owned()],
+            is_running: false,
+            rx: None,
+        }
+    }
+}
+
+impl BackupApp {
+    fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        // Muat pengaturan tersimpan jika ada
+        if let Some(storage) = cc.storage {
+            return eframe::get_value(storage, eframe::APP_KEY).unwrap_or_default();
+        }
+        Self::default()
+    }
+
+    fn start_sync(&mut self) {
+        let src = PathBuf::from(self.src_path.trim());
+        let dst = PathBuf::from(self.dst_path.trim());
+
+        if !src.exists() {
+            self.logs.push("[ERROR] Folder sumber tidak ditemukan!".to_owned());
+            return;
+        }
+        if self.dst_path.trim().is_empty() {
+            self.logs.push("[ERROR] Folder tujuan belum diisi!".to_owned());
+            return;
+        }
+
+        let excludes: HashSet<String> = self
+            .exclude_input
+            .split(',')
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .collect();
+
+        let (tx, rx) = mpsc::channel();
+        self.rx = Some(rx);
+        self.is_running = true;
+        self.logs.clear();
+        self.logs.push("Memulai sinkronisasi mirror...".to_owned());
+
+        thread::spawn(move || {
+            match run_mirror(&src, &dst, &excludes, &tx) {
+                Ok((copied, deleted)) => {
+                    let _ = tx.send(WorkerMsg::Done(copied, deleted));
+                }
+                Err(e) => {
+                    let _ = tx.send(WorkerMsg::Error(e.to_string()));
+                }
+            }
+        });
+    }
+}
+
+impl eframe::App for BackupApp {
+    // Otomatis dipanggil eframe secara berkala dan saat aplikasi ditutup
+    fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        eframe::set_value(storage, eframe::APP_KEY, self);
+    }
+
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if let Some(rx) = &self.rx {
+            while let Ok(msg) = rx.try_recv() {
+                match msg {
+                    WorkerMsg::Log(line) => self.logs.push(line),
+                    WorkerMsg::Done(c, d) => {
+                        self.logs.push(format!(
+                            "SELESAI! Disalin/diperbarui: {}, Dihapus di tujuan: {}",
+                            c, d
+                        ));
+                        self.is_running = false;
+                    }
+                    WorkerMsg::Error(err) => {
+                        self.logs.push(format!("[ERROR] {}", err));
+                        self.is_running = false;
+                    }
+                }
+            }
+            if self.is_running {
+                ctx.request_repaint();
+            }
+        }
+
+        egui::CentralPanel::default().show(ctx, |ui| {
+            ui.heading("Project Mirror Backup");
+            ui.add_space(10.0);
+
+            egui::Grid::new("form_grid")
+                .num_columns(3)
+                .spacing([8.0, 8.0])
+                .show(ui, |ui| {
+                    ui.label("Folder Sumber:");
+                    ui.add(egui::TextEdit::singleline(&mut self.src_path).desired_width(340.0));
+                    if ui.add_enabled(!self.is_running, egui::Button::new("Pilih...")).clicked() {
+                        if let Some(folder) = FileDialog::new().pick_folder() {
+                            self.src_path = folder.display().to_string();
+                        }
+                    }
+                    ui.end_row();
+
+                    ui.label("Folder Tujuan:");
+                    ui.add(egui::TextEdit::singleline(&mut self.dst_path).desired_width(340.0));
+                    if ui.add_enabled(!self.is_running, egui::Button::new("Pilih...")).clicked() {
+                        if let Some(folder) = FileDialog::new().pick_folder() {
+                            self.dst_path = folder.display().to_string();
+                        }
+                    }
+                    ui.end_row();
+
+                    ui.label("Pengecualian:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.exclude_input)
+                            .desired_width(340.0)
+                            .hint_text("Pisahkan dengan koma, misal: node_modules, .git"),
+                    );
+                    ui.label("(pisahkan koma)");
+                    ui.end_row();
+                });
+
+            ui.add_space(12.0);
+
+            ui.horizontal(|ui| {
+                let btn_label = if self.is_running {
+                    "Sedang Menyinkronkan..."
+                } else {
+                    "Mulai Backup Sekarang"
+                };
+                if ui.add_enabled(!self.is_running, egui::Button::new(btn_label)).clicked() {
+                    self.start_sync();
+                }
+                if ui.add_enabled(!self.is_running, egui::Button::new("Bersihkan Log")).clicked() {
+                    self.logs.clear();
+                }
+                if ui.add_enabled(!self.is_running, egui::Button::new("Reset Default")).clicked() {
+                    *self = Self::default();
+                    self.logs = vec!["Pengaturan dikembalikan ke bawaan.".to_owned()];
+                }
+            });
+
+            ui.add_space(10.0);
+            ui.separator();
+            ui.label("Log Aktivitas:");
+
+            egui::ScrollArea::vertical()
+                .stick_to_bottom(true)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    for line in &self.logs {
+                        ui.monospace(line);
+                    }
+                });
+        });
+    }
+}
+
+fn run_mirror(
+    src: &Path,
+    dst: &Path,
+    excludes: &HashSet<String>,
+    tx: &Sender<WorkerMsg>,
+) -> io::Result<(usize, usize)> {
+    let mut copied = 0;
+    let mut deleted = 0;
+
+    if !dst.exists() {
+        fs::create_dir_all(dst)?;
+    }
+
+    let mut valid_names = HashSet::new();
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if entry.file_type()?.is_dir() && excludes.contains(name_str.as_ref()) {
+            continue;
+        }
+        valid_names.insert(name);
+    }
+
+    for entry in fs::read_dir(dst)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let target = entry.path();
+        if !valid_names.contains(&name) {
+            if entry.file_type()?.is_dir() {
+                let _ = tx.send(WorkerMsg::Log(format!("[HAPUS DIR]  {}", target.display())));
+                fs::remove_dir_all(&target)?;
+            } else {
+                let _ = tx.send(WorkerMsg::Log(format!("[HAPUS FILE] {}", target.display())));
+                fs::remove_file(&target)?;
+            }
+            deleted += 1;
+        }
+    }
+
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        let s_path = entry.path();
+        let d_path = dst.join(&name);
+
+        if entry.file_type()?.is_dir() {
+            if excludes.contains(name_str.as_ref()) {
+                continue;
+            }
+            let (c, d) = run_mirror(&s_path, &d_path, excludes, tx)?;
+            copied += c;
+            deleted += d;
+        } else if should_copy(&s_path, &d_path)? {
+            let _ = tx.send(WorkerMsg::Log(format!("[SALIN]      {}", d_path.display())));
+            fs::copy(&s_path, &d_path)?;
+            copied += 1;
+        }
+    }
+
+    Ok((copied, deleted))
+}
+
+fn should_copy(src: &Path, dst: &Path) -> io::Result<bool> {
+    if !dst.exists() {
+        return Ok(true);
+    }
+    let s_meta = fs::metadata(src)?;
+    let d_meta = fs::metadata(dst)?;
+    if s_meta.len() != d_meta.len() {
+        return Ok(true);
+    }
+    let s_time = s_meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+    let d_time = d_meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+    match s_time.duration_since(d_time) {
+        Ok(diff) => Ok(diff.as_secs() > 2),
+        Err(_) => Ok(false),
+    }
+}
+
+fn main() -> eframe::Result {
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default().with_inner_size([560.0, 420.0]),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "Project Mirror Backup",
+        options,
+        Box::new(|cc| Ok(Box::new(BackupApp::new(cc)))),
+    )
+}
