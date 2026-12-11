@@ -4,6 +4,16 @@ Aplikasi desktop Windows sederhana (Rust + [egui/eframe](https://github.com/emil
 
 Aplikasi ini dibuat sebagai pengganti skrip `Backup_Project.bat`.
 
+## Download
+
+**[⬇ Unduh backup_gui.exe (versi terbaru)](https://github.com/aguspuryanto/backup_gui/releases/latest/download/backup_gui.exe)**
+
+Tidak perlu instalasi atau Rust. Cukup unduh lalu klik dua kali. Butuh Windows 10/11 64-bit.
+
+- Semua versi dan catatan rilis: [halaman Releases](https://github.com/aguspuryanto/backup_gui/releases)
+- Hash SHA-256 untuk verifikasi file tercantum di catatan rilis setiap versi. Cek dengan `certutil -hashfile backup_gui.exe SHA256`.
+- Windows SmartScreen mungkin menampilkan peringatan karena file belum ditandatangani. Klik **More info → Run anyway**.
+
 ## Fitur
 
 - **Sinkronisasi mirror**: folder tujuan dibuat sama persis dengan folder sumber. File baru/berubah disalin, file yang tidak lagi ada di sumber **dihapus** dari tujuan.
@@ -33,7 +43,7 @@ Aplikasi ini dibuat sebagai pengganti skrip `Backup_Project.bat`.
 └─────────────────────────────────────────────────────────────┘
 ```
 
-## Kebutuhan
+## Kebutuhan (untuk build dari kode sumber)
 
 - Windows 10/11
 - [Rust](https://rustup.rs/) (toolchain `stable-x86_64-pc-windows-msvc`)
